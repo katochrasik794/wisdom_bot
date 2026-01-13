@@ -4,31 +4,35 @@ import schedule
 import time
 import sqlite3
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import calendar
 
 # ================= CONFIG =================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
 
 if not BOT_TOKEN or not CHANNEL_ID:
-    raise RuntimeError("❌ BOT_TOKEN or CHANNEL_ID not set in environment")
+    raise RuntimeError("❌ BOT_TOKEN or CHANNEL_ID not set")
 
-# ✅ BEST FREE FOREX RSS FEEDS
+# RSS feeds
 RSS_FEEDS = [
-    "https://www.investing.com/rss/news_25.rss",          # Investing.com Forex
-    "https://www.actionforex.com/rss.xml",                # ActionForex
-    "https://www.fxempire.com/api/v1/en/articles/rss/news",  # FXEmpire
-    "https://www.litefinance.org/rss/",                    # LiteFinance
-    "https://www.ifxlive.com/forex_rss"                   # InstaForex
+    "https://www.investing.com/rss/news_25.rss",
+    "https://www.actionforex.com/rss.xml",
+    "https://www.fxempire.com/api/v1/en/articles/rss/news",
+    "https://www.litefinance.org/rss/",
+    "https://www.ifxlive.com/forex_rss"
 ]
 
-# Forex keyword filter
 KEYWORDS = [
     "forex", "fx", "usd", "eur", "gbp", "jpy",
     "aud", "cad", "chf", "nzd", "currency",
     "interest rate", "inflation", "central bank",
     "federal reserve", "ecb", "boj", "boe"
 ]
+
+# Fetch news from last N days
+DAYS_BACK = 3
+CUTOFF_TIME = datetime.now(timezone.utc) - timedelta(days=DAYS_BACK)
 
 # ================= DATABASE =================
 conn = sqlite3.connect("news.db", check_same_thread=False)
@@ -49,8 +53,7 @@ def send_message(text):
         "parse_mode": "HTML",
         "disable_web_page_preview": True
     }
-    r = requests.post(url, json=payload, timeout=10)
-    return r.ok
+    return requests.post(url, json=payload, timeout=10).ok
 
 # ================= UTILS =================
 def is_posted(news_id):
@@ -65,15 +68,29 @@ def keyword_match(text):
     text = text.lower()
     return any(k in text for k in KEYWORDS)
 
+def get_entry_datetime(entry):
+    """
+    Safely extract published time from RSS entry
+    """
+    if hasattr(entry, "published_parsed") and entry.published_parsed:
+       return datetime.fromtimestamp(
+    calendar.timegm(entry.published_parsed),
+    tz=timezone.utc
+)
+
+    if hasattr(entry, "updated_parsed") and entry.updated_parsed:
+        return datetime.utcfromtimestamp(calendar.timegm(entry.updated_parsed))
+    return None
+
 # ================= FETCH & POST =================
 def fetch_and_post():
-    print("🔍 Checking forex news...")
+    print("🔍 Checking forex news (last 3 days)...")
 
     for feed_url in RSS_FEEDS:
         feed = feedparser.parse(feed_url)
 
-        for entry in feed.entries[:5]:
-            news_id = entrys = entry.get("id") or entry.get("link")
+        for entry in feed.entries:
+            news_id = entry.get("id") or entry.get("link")
             title = entry.get("title", "")
             link = entry.get("link", "")
 
@@ -83,19 +100,27 @@ def fetch_and_post():
             if not keyword_match(title):
                 continue
 
+            published_time = get_entry_datetime(entry)
+            if not published_time:
+                continue
+
+            # ⏱ Date filter (last 3 days)
+            if published_time < CUTOFF_TIME:
+                continue
+
             message = f"""
 📊 <b>Forex News Update</b>
 
 📰 {title}
 
 🔗 <a href="{link}">Read more</a>
-🕒 {datetime.utcnow().strftime('%d %b %Y | %H:%M UTC')}
+🕒 {published_time.strftime('%d %b %Y | %H:%M UTC')}
 """.strip()
 
             try:
                 if send_message(message):
                     mark_posted(news_id)
-                    time.sleep(2)  # anti-spam
+                    time.sleep(2)
             except Exception as e:
                 print("Telegram error:", e)
 
@@ -103,9 +128,7 @@ def fetch_and_post():
 schedule.every(10).minutes.do(fetch_and_post)
 
 print("🚀 Forex Telegram RSS Bot Started")
-
-# First run immediately (remove later if you want)
-fetch_and_post()
+fetch_and_post()  # ✅ first run: last 3 days
 
 while True:
     schedule.run_pending()
